@@ -12,3 +12,11 @@ corpus/
 *.log
 records.jsonl
 .env
+macos/.mcache/
+macos/Voice Dictate.app/
+macos/AppIcon.iconset/
+macos/AppIcon.icns
+macos/VoiceDictate
+ui/node_modules/
+ui/dist/
+ui/tsconfig.tsbuildinfo

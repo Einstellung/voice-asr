@@ -1,0 +1,72 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root,
+  .dark {
+    --background: 228 10% 10%;
+    --foreground: 210 20% 96%;
+    --card: 228 10% 13%;
+    --card-foreground: 210 20% 96%;
+    --popover: 228 10% 14%;
+    --popover-foreground: 210 20% 96%;
+    --primary: 158 64% 52%;
+    --primary-foreground: 160 60% 8%;
+    --secondary: 228 10% 17%;
+    --secondary-foreground: 210 20% 92%;
+    --muted: 228 10% 17%;
+    --muted-foreground: 215 12% 60%;
+    --accent: 228 10% 19%;
+    --accent-foreground: 210 20% 96%;
+    --border: 0 0% 100% / 0.08;
+    --input: 0 0% 100% / 0.11;
+    --ring: 158 64% 52%;
+    --radius: 0.85rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    background-color: #16171b;
+    overflow: hidden;
+    user-select: none;
+  }
+}
+
+@keyframes voiceWaveBar {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+    opacity: 0.42;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 0.95;
+  }
+}
+
+@keyframes micBreath {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.22);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(16, 185, 129, 0);
+    transform: scale(1.04);
+  }
+}
+
+.animate-voice-bar {
+  transform-origin: center;
+  animation: voiceWaveBar var(--wave-dur, 1.1s) ease-in-out infinite;
+  animation-delay: var(--wave-delay, 0s);
+}
+
+.animate-mic-breath {
+  animation: micBreath 2.4s ease-in-out infinite;
+}

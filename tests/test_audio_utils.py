@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from audio_utils import TARGET_SR, decode_to_16k_mono, normalize_level, voiced_stats
+from audio_utils import TARGET_SR, decode_to_16k_mono, normalize_level, speech_activity, voiced_stats
 
 
 class AudioUtilsTests(unittest.TestCase):
@@ -41,6 +41,33 @@ class AudioUtilsTests(unittest.TestCase):
         rms_db, count = voiced_stats(silence, floor_dbfs=-50.0)
         self.assertEqual(count, 0)
         self.assertEqual(rms_db, -200.0)
+
+    def test_speech_activity_rejects_steady_room_hiss(self) -> None:
+        rng = np.random.default_rng(42)
+        # Steady -46 dBFS room noise across 2 seconds
+        hiss = (0.005 * rng.standard_normal(TARGET_SR * 2)).astype(np.float32)
+        active_s, max_run_s = speech_activity(hiss, floor_dbfs=-50.0)
+        self.assertEqual(max_run_s, 0.0)
+        self.assertLess(active_s, 0.1)
+
+    def test_speech_activity_rejects_isolated_click_spike(self) -> None:
+        audio = np.zeros(TARGET_SR * 2, dtype=np.float32)
+        # Single 20ms click spike in silence
+        audio[8000:8320] = 0.25
+        active_s, max_run_s = speech_activity(audio, floor_dbfs=-50.0)
+        self.assertLess(max_run_s, 0.08)
+        self.assertLess(active_s, 0.08)
+
+    def test_speech_activity_preserves_quiet_whisper(self) -> None:
+        rng = np.random.default_rng(7)
+        audio = (0.0003 * rng.standard_normal(TARGET_SR * 2)).astype(np.float32)  # ~ -70 dBFS floor
+        t = np.arange(int(TARGET_SR * 0.6), dtype=np.float32) / TARGET_SR
+        # 0.6s quiet whisper at ~ -45 dBFS peak/rms
+        whisper = (0.008 * np.sin(2 * np.pi * 260.0 * t)).astype(np.float32)
+        audio[TARGET_SR // 2 : TARGET_SR // 2 + whisper.size] += whisper
+        active_s, max_run_s = speech_activity(audio, floor_dbfs=-50.0)
+        self.assertGreaterEqual(active_s, 0.5)
+        self.assertGreaterEqual(max_run_s, 0.5)
 
 
 if __name__ == "__main__":

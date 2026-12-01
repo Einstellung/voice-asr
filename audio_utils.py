@@ -71,3 +71,35 @@ def normalize_level(audio: np.ndarray, target_dbfs: float = -20.0, floor_dbfs: f
     out = audio * (10 ** (gain_db / 20.0))
     np.clip(out, -peak_limit, peak_limit, out=out)
     return out.astype(np.float32), rms_db, gain_db
+
+
+def speech_activity(audio: np.ndarray, floor_dbfs: float = -50.0,
+                    snr_margin_db: float = 6.0) -> tuple[float, float]:
+    """Measure frame-level (20ms) speech activity above an adaptive noise floor.
+
+    Returns (active_speech_seconds, max_contiguous_speech_seconds).
+    """
+    frame = TARGET_SR // 50  # 20ms = 320 samples
+    n = audio.size // frame
+    if n == 0:
+        return 0.0, 0.0
+    frames = audio[: n * frame].reshape(n, frame).astype(np.float64)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    frame_db = 20.0 * np.log10(np.maximum(rms, 1e-10))
+
+    p15 = float(np.percentile(frame_db, 15))
+    p95 = float(np.percentile(frame_db, 95))
+    thr = max(floor_dbfs, p15 + snr_margin_db) if p95 < -32.0 else floor_dbfs
+
+    active_mask = frame_db > thr
+    active_s = float(np.sum(active_mask)) * 0.02
+    max_run = 0
+    cur_run = 0
+    for flag in active_mask:
+        if flag:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    return active_s, max_run * 0.02
