@@ -1,6 +1,6 @@
 # voice-asr：本地多模态大模型语音输入后端（Qwen3-ASR-1.7B + fcitx5-vinput）
 
-面向 Linux 桌面端（`fcitx5` + [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput)）的纯本地语音识别服务：使用 **`Qwen/Qwen3-ASR-1.7B-hf`**（`transformers` 原生 `AutoModelForMultimodalLM`）提供 OpenAI 兼容的 `/v1/audio/transcriptions` 接口，支持低音量说话人声归一化、热词上下文热重载、静音过滤与可选语音语料留存。
+面向 Linux 桌面端（`fcitx5` + [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput)）与 **macOS（Apple Silicon MPS，见 [macOS 一键安装与使用指南](macos/README.md)）** 的纯本地语音识别服务：使用 **`Qwen/Qwen3-ASR-1.7B-hf`**（`transformers` 原生 `AutoModelForMultimodalLM`）提供 OpenAI 兼容的 `/v1/audio/transcriptions` 接口，支持低音量说话人声归一化、热词上下文热重载、静音过滤与可选语音语料留存。
 
 ## 整体链路
 
@@ -37,6 +37,8 @@ voice-asr/
 ├── tests/
 │   ├── test_audio_utils.py       # 音频处理离线单元测试
 │   └── smoke_test.py             # HTTP 接口冒烟测试
+├── macos/                        # macOS 原生语音输入客户端（悬浮胶囊 HUD + 设置页宿主）与脚本
+├── ui/                           # 原生设置窗口前端（React + Vite + shadcn/ui，可选构建）
 └── docs/BENCHMARKS.md            # 本地评测对比记录
 ```
 
@@ -111,7 +113,8 @@ systemctl --user stop voice-asr.service
 |---|---|---|
 | `VOICE_ASR_HOST` / `VOICE_ASR_PORT` | `127.0.0.1` / `8765` | 监听地址与端口 |
 | `VOICE_ASR_MODEL` / `VOICE_ASR_MODEL_REVISION` | `Qwen/Qwen3-ASR-1.7B-hf` / `bcd2b5b7...` | Hugging Face 模型与锁定版本 |
-| `VOICE_ASR_DEVICE` | `cuda:0` | 推理设备 |
+| `VOICE_ASR_DEVICE` | `auto` | 推理设备（自动选择 `cuda:0` / `mps` / `cpu`，也可手动指定） |
+| `VOICE_ASR_DTYPE` | `auto` | 计算精度（`cuda`/`mps` 默认 `bfloat16`，`cpu` 默认 `float32`，可选 `fp16`/`fp32`） |
 | `VOICE_ASR_LANGUAGE` | `Chinese` | 默认语言 |
 | `VOICE_ASR_CONTEXT_FILE` | `./context.txt` | 热词/上下文文件 |
 | `VOICE_ASR_SAVE_CORPUS` | `1` | 语料留存开关（`0` 关闭） |
