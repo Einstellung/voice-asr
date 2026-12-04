@@ -14,6 +14,7 @@ import os
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -97,6 +98,9 @@ class Engine:
             S.model_id, revision=S.model_revision, dtype=torch.bfloat16, device_map=S.device)
         self.model.eval()
         self.lock = threading.Lock()
+        # All CUDA work runs on this one thread: every thread that touches CUDA gets its own cuBLAS
+        # handle and workspace (~16 MB each) that empty_cache() cannot reclaim.
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-infer")
         self.cuda = self.model.device.type == "cuda"
         # Reserved VRAM after warm-up. PyTorch's caching allocator keeps blocks from the longest
         # utterance seen so far; once reserved drifts past this baseline + slack we hand them back.
@@ -112,6 +116,9 @@ class Engine:
 
     def transcribe(self, audio: np.ndarray, language: str, prompt: str) -> tuple[str, tuple[int, int] | None]:
         """Return (text, released) where released is (reserved MB before, after) if the cache was emptied."""
+        return self.pool.submit(self._transcribe, audio, language, prompt).result()
+
+    def _transcribe(self, audio: np.ndarray, language: str, prompt: str) -> tuple[str, tuple[int, int] | None]:
         torch = self.torch
         kw = {"audio": audio}
         if language:

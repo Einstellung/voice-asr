@@ -121,11 +121,11 @@ systemctl --user stop voice-asr.service
 | `VOICE_ASR_MIN_DURATION` / `VOICE_ASR_MIN_VOICED` | `0.3` / `0.1` | 过短/静音拦截阈值（秒） |
 | `VOICE_ASR_MAX_NEW_TOKENS` | `1024` | 最大生成 token 数 |
 | `VOICE_ASR_WARMUP` | `1` | 启动时是否空跑一次推理预热 |
-| `VOICE_ASR_CACHE_SLACK_MB` | `512` | Release PyTorch's cached VRAM after a request once reserved exceeds the post-warm-up baseline by this many MB |
+| `VOICE_ASR_CACHE_SLACK_MB` | `512` | 显存缓存比预热后多出这么多 MB 时，请求结束后归还给驱动 |
 
-### VRAM usage
+### 显存
 
-PyTorch's caching allocator keeps the memory used by the longest utterance seen so far, so without intervention the process's VRAM creeps up over days of uptime (allocated memory itself stays flat). After each request the service compares `torch.cuda.memory_reserved()` with the baseline recorded after warm-up and calls `torch.cuda.empty_cache()` once it exceeds the baseline by `VOICE_ASR_CACHE_SLACK_MB` (default 512). On an RTX 3060 the release takes 2–15 ms and the next request shows no measurable slowdown. `GET /health` reports `allocated_mb` and `reserved_mb`; the request log line notes reserved MB before and after whenever a release happens.
+PyTorch 的缓存分配器会留着处理过的最长那句话占的显存，长时间运行后进程显存只涨不降（实际在用的 allocated 不变）。每次请求结束时，若 `torch.cuda.memory_reserved()` 比预热后的基线多出 `VOICE_ASR_CACHE_SLACK_MB`（默认 512），就调用 `torch.cuda.empty_cache()` 归还，RTX 3060 上耗时 2–15 ms，下一次请求没有可测的变慢。推理固定在一个线程上跑，避免每个工作线程各占一份 cuBLAS 工作区。`GET /health` 返回 `allocated_mb` 和 `reserved_mb`；发生归还时请求日志会记下前后的 reserved。
 
 ## 测试
 
