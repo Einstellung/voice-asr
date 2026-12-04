@@ -53,6 +53,7 @@ class Settings:
     min_voiced_s = float(_env("VOICE_ASR_MIN_VOICED", "0.1"))
     max_new_tokens = int(_env("VOICE_ASR_MAX_NEW_TOKENS", "1024"))
     warmup = _env_bool("VOICE_ASR_WARMUP", True)
+    cache_slack_mb = float(_env("VOICE_ASR_CACHE_SLACK_MB", "512"))
 
 
 S = Settings()
@@ -96,9 +97,21 @@ class Engine:
             S.model_id, revision=S.model_revision, dtype=torch.bfloat16, device_map=S.device)
         self.model.eval()
         self.lock = threading.Lock()
+        self.cuda = self.model.device.type == "cuda"
+        # Reserved VRAM after warm-up. PyTorch's caching allocator keeps blocks from the longest
+        # utterance seen so far; once reserved drifts past this baseline + slack we hand them back.
+        self.reserved_baseline: int | None = None
         log.info("model %s loaded in %.1fs", S.model_id, time.time() - t0)
 
-    def transcribe(self, audio: np.ndarray, language: str, prompt: str) -> str:
+    def memory_mb(self) -> dict:
+        if not self.cuda:
+            return {}
+        dev = self.model.device
+        return {"allocated_mb": round(self.torch.cuda.memory_allocated(dev) / 2**20),
+                "reserved_mb": round(self.torch.cuda.memory_reserved(dev) / 2**20)}
+
+    def transcribe(self, audio: np.ndarray, language: str, prompt: str) -> tuple[str, tuple[int, int] | None]:
+        """Return (text, released) where released is (reserved MB before, after) if the cache was emptied."""
         torch = self.torch
         kw = {"audio": audio}
         if language:
@@ -110,7 +123,18 @@ class Engine:
             out = self.model.generate(**inputs, max_new_tokens=S.max_new_tokens, do_sample=False)
             gen = out[:, inputs["input_ids"].shape[1]:]
             text = self.processor.decode(gen, return_format="transcription_only")[0]
-        return text.strip()
+            released = self._release_cache()
+        return text.strip(), released
+
+    def _release_cache(self) -> tuple[int, int] | None:
+        if not self.cuda or self.reserved_baseline is None:
+            return None
+        cuda, dev = self.torch.cuda, self.model.device
+        before = cuda.memory_reserved(dev)
+        if before - self.reserved_baseline <= S.cache_slack_mb * 2**20:
+            return None
+        cuda.empty_cache()
+        return round(before / 2**20), round(cuda.memory_reserved(dev) / 2**20)
 
 
 context = ContextFile(S.context_file)
@@ -126,6 +150,9 @@ def _load_engine() -> None:
         rng = np.random.default_rng(0)
         engine.transcribe((rng.standard_normal(TARGET_SR) * 0.01).astype(np.float32), S.language, "")
         log.info("warm-up done in %.2fs", time.time() - t)
+    if engine.cuda:
+        engine.reserved_baseline = engine.torch.cuda.memory_reserved(engine.model.device)
+        log.info("VRAM after warm-up: %s", engine.memory_mb())
     context.get()
 
 
@@ -160,7 +187,7 @@ def _respond(text: str, fmt: str, extra: dict):
 @app.get("/health")
 def health():
     return {"status": "ok" if engine else "loading", "model": S.model_id, "context": context.get(),
-            "save_corpus": S.save_corpus}
+            "save_corpus": S.save_corpus, **(engine.memory_mb() if engine else {})}
 
 
 @app.get("/v1/models")
@@ -199,17 +226,18 @@ def transcriptions(
     elif n_voiced / TARGET_SR < S.min_voiced_s:
         skipped = "silent"
 
-    rms_db = gain_db = None
+    rms_db = gain_db = released = None
     if skipped:
         text = ""
     else:
         norm, rms_db, gain_db = normalize_level(audio, S.target_dbfs, S.floor_dbfs)
-        text = engine.transcribe(norm, lang, ctx)
+        text, released = engine.transcribe(norm, lang, ctx)
     t_end = time.perf_counter()
     lat = {"decode_ms": round((t_dec - t0) * 1000, 1), "infer_ms": round((t_end - t_dec) * 1000, 1),
            "total_ms": round((t_end - t0) * 1000, 1)}
-    log.info("[%s] %.2fs audio -> %.0f ms%s: %s", req_id, duration, lat["total_ms"],
-             f" ({skipped})" if skipped else "", text)
+    log.info("[%s] %.2fs audio -> %.0f ms%s%s: %s", req_id, duration, lat["total_ms"],
+             f" ({skipped})" if skipped else "",
+             f" [cache released: reserved {released[0]} -> {released[1]} MB]" if released else "", text)
 
     if S.save_corpus and not skipped:
         record = {"id": req_id, "timestamp": now.isoformat(timespec="milliseconds"), "audio": None,
