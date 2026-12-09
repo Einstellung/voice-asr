@@ -14,6 +14,8 @@ dependencies = [
     "soxr>=0.5",
     "av>=14",
     "numpy>=2",
+    "httpx>=0.27",
+    "pypinyin>=0.53",
 ]
 
 [tool.uv]

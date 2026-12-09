@@ -24,6 +24,13 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from audio_utils import TARGET_SR, decode_to_16k_mono, normalize_level, voiced_stats
+from corrector import (
+    CloudCorrector,
+    CorrectionResult,
+    CorrectorConfig,
+    Pass1Decode,
+    extract_pass1_hints,
+)
 from hotwords import (
     DEFAULT_WINDOW_CLASSES,
     DynamicHotwordConfig,
@@ -45,11 +52,22 @@ def _env_bool(name: str, default: bool) -> bool:
     return default if v is None else v.strip().lower() in {"1", "true", "yes", "on"}
 
 
+DEFAULT_MODEL_ID = "Qwen/Qwen3-ASR-1.7B-hf"
+DEFAULT_MODEL_REVISION = "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
+
+
+def resolve_model_revision(model_id: str, env_revision: str | None) -> str:
+    """Return explicit revision if set, default revision for the pinned base model, else empty."""
+    if env_revision is not None:
+        return env_revision.strip()
+    return DEFAULT_MODEL_REVISION if model_id == DEFAULT_MODEL_ID else ""
+
+
 class Settings:
     host = _env("VOICE_ASR_HOST", "127.0.0.1")
     port = int(_env("VOICE_ASR_PORT", "8765"))
-    model_id = _env("VOICE_ASR_MODEL", "Qwen/Qwen3-ASR-1.7B-hf")
-    model_revision = _env("VOICE_ASR_MODEL_REVISION", "bcd2b5b7f32b480ab5790554cfa8347f246a14f3")
+    model_id = _env("VOICE_ASR_MODEL", DEFAULT_MODEL_ID)
+    model_revision = resolve_model_revision(model_id, os.environ.get("VOICE_ASR_MODEL_REVISION"))
     lora_dir = Path(v).expanduser() if (v := _env("VOICE_ASR_LORA_DIR", "").strip()) else None
     device = _env("VOICE_ASR_DEVICE", "cuda:0")
     language = _env("VOICE_ASR_LANGUAGE", "Chinese")
@@ -76,6 +94,21 @@ class Settings:
         for s in _env("VOICE_ASR_DYNAMIC_WINDOW_CLASSES", ",".join(DEFAULT_WINDOW_CLASSES)).split(",")
         if s.strip()
     )
+    corrector_enabled = _env_bool("VOICE_ASR_CORRECTOR", False)
+    corrector_base_url = _env("VOICE_ASR_CORRECTOR_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+    corrector_model = _env("VOICE_ASR_CORRECTOR_MODEL", "deepseek-flash")
+    corrector_api_key = _env("VOICE_ASR_CORRECTOR_API_KEY", "").strip() or (
+        _env("DEEPSEEK_API_KEY", "").strip() if "deepseek.com" in corrector_base_url else ""
+    )
+    corrector_thinking_disabled = _env_bool("VOICE_ASR_CORRECTOR_THINKING_DISABLED", True)
+    corrector_extra_body = _env("VOICE_ASR_CORRECTOR_EXTRA_BODY", "").strip()
+    corrector_min_prob_gate = float(_env("VOICE_ASR_CORRECTOR_MIN_PROB_GATE", "0.75"))
+    corrector_timeout_s = float(_env("VOICE_ASR_CORRECTOR_TIMEOUT_S", "3.0"))
+    corrector_max_tokens = int(_env("VOICE_ASR_CORRECTOR_MAX_TOKENS", "128"))
+    corrector_direct = _env_bool("VOICE_ASR_CORRECTOR_DIRECT", True)
+    corrector_history_turns = int(_env("VOICE_ASR_CORRECTOR_HISTORY_TURNS", "3"))
+    corrector_history_ttl_s = float(_env("VOICE_ASR_CORRECTOR_HISTORY_TTL_S", "300"))
+    corrector_conf_thresh = float(_env("VOICE_ASR_CORRECTOR_CONF_THRESH", "0.85"))
 
 
 S = Settings()
@@ -142,24 +175,61 @@ class Engine:
         return {"allocated_mb": round(self.torch.cuda.memory_allocated(dev) / 2**20),
                 "reserved_mb": round(self.torch.cuda.memory_reserved(dev) / 2**20)}
 
+    def _prepare_inputs(self, audio: np.ndarray, language: str, prompt: str):
+        kw: dict = {"audio": audio}
+        if language:
+            kw["language"] = language
+        if prompt:
+            kw["prompt"] = prompt
+        return self.processor.apply_transcription_request(**kw).to(self.model.device, self.model.dtype)
+
     def transcribe(self, audio: np.ndarray, language: str, prompt: str) -> tuple[str, tuple[int, int] | None]:
         """Return (text, released) where released is (reserved MB before, after) if the cache was emptied."""
         return self.pool.submit(self._transcribe, audio, language, prompt).result()
 
     def _transcribe(self, audio: np.ndarray, language: str, prompt: str) -> tuple[str, tuple[int, int] | None]:
         torch = self.torch
-        kw = {"audio": audio}
-        if language:
-            kw["language"] = language
-        if prompt:
-            kw["prompt"] = prompt
         with self.lock, torch.inference_mode():
-            inputs = self.processor.apply_transcription_request(**kw).to(self.model.device, self.model.dtype)
+            inputs = self._prepare_inputs(audio, language, prompt)
             out = self.model.generate(**inputs, max_new_tokens=S.max_new_tokens, do_sample=False)
             gen = out[:, inputs["input_ids"].shape[1]:]
             text = self.processor.decode(gen, return_format="transcription_only")[0]
+            del out
             released = self._release_cache()
         return text.strip(), released
+
+    def transcribe_with_hints(
+        self,
+        audio: np.ndarray,
+        language: str,
+        prompt: str,
+        conf_thresh: float = 0.85,
+    ) -> tuple[Pass1Decode, tuple[int, int] | None]:
+        """Return (Pass1Decode, released) with token-level low-confidence spans for second-stage correction."""
+        return self.pool.submit(self._transcribe_with_hints, audio, language, prompt, conf_thresh).result()
+
+    def _transcribe_with_hints(
+        self,
+        audio: np.ndarray,
+        language: str,
+        prompt: str,
+        conf_thresh: float,
+    ) -> tuple[Pass1Decode, tuple[int, int] | None]:
+        torch = self.torch
+        with self.lock, torch.inference_mode():
+            inputs = self._prepare_inputs(audio, language, prompt)
+            plen = int(inputs["input_ids"].shape[1])
+            out = self.model.generate(
+                **inputs,
+                max_new_tokens=S.max_new_tokens,
+                do_sample=False,
+                output_scores=True,
+                return_dict_in_generate=True,
+            )
+            pass1 = extract_pass1_hints(out.sequences, out.scores, plen, self.processor, conf_thresh=conf_thresh)
+            del out
+            released = self._release_cache()
+        return pass1, released
 
     def _release_cache(self) -> tuple[int, int] | None:
         if not self.cuda or self.reserved_baseline is None:
@@ -184,6 +254,22 @@ dynamic_resolver = DynamicHotwordResolver(
     )
 )
 engine: Engine | None = None
+corrector = CloudCorrector(
+    CorrectorConfig(
+        enabled=S.corrector_enabled,
+        api_key=S.corrector_api_key,
+        base_url=S.corrector_base_url,
+        model=S.corrector_model,
+        thinking_disabled=S.corrector_thinking_disabled,
+        extra_body_json=S.corrector_extra_body,
+        min_prob_gate=S.corrector_min_prob_gate,
+        timeout_s=S.corrector_timeout_s,
+        max_tokens=S.corrector_max_tokens,
+        direct=S.corrector_direct,
+        history_max_turns=S.corrector_history_turns,
+        history_ttl_s=S.corrector_history_ttl_s,
+    )
+)
 corpus_lock = threading.Lock()
 
 
@@ -217,7 +303,10 @@ def _load_engine() -> None:
 @asynccontextmanager
 async def lifespan(_app):
     _load_engine()
-    yield
+    try:
+        yield
+    finally:
+        corrector.close()
 
 
 app = FastAPI(title="voice-asr", version="0.1.0", lifespan=lifespan)
@@ -248,6 +337,7 @@ def health():
             **({"lora": S.lora_dir.name} if S.lora_dir else {}),
             "context": context.get(), "dynamic_hotwords": S.dynamic_hotwords,
             "dynamic_ttl_s": S.dynamic_ttl_s, "save_corpus": S.save_corpus,
+            "corrector": corrector.health_info(),
             **(engine.memory_mb() if engine else {})}
 
 
@@ -295,17 +385,29 @@ def transcriptions(
 
     rms_db = gain_db = released = None
     dyn: HotwordResolution | None = None
+    corr: CorrectionResult | None = None
+    t_inf0 = t_inf1 = t_dec
     if skipped:
         text = ""
     else:
         dyn = _resolve_request_prompt(prompt)
         ctx = dyn.prompt
         norm, rms_db, gain_db = normalize_level(audio, S.target_dbfs, S.floor_dbfs)
-        text, released = engine.transcribe(norm, lang, ctx)
+        if corrector.is_active():
+            t_inf0 = time.perf_counter()
+            pass1, released = engine.transcribe_with_hints(norm, lang, ctx, conf_thresh=S.corrector_conf_thresh)
+            t_inf1 = time.perf_counter()
+            corr = corrector.correct(pass1, glossary=ctx)
+            text = corr.text
+        else:
+            t_inf0 = time.perf_counter()
+            text, released = engine.transcribe(norm, lang, ctx)
+            t_inf1 = time.perf_counter()
     t_end = time.perf_counter()
     lat = {"decode_ms": round((t_dec - t0) * 1000, 1),
            **({"dyn_ms": dyn.resolve_ms} if dyn is not None else {}),
-           "infer_ms": round((t_end - t_dec) * 1000, 1),
+           "infer_ms": round((t_inf1 - t_inf0) * 1000, 1) if not skipped else 0.0,
+           **({"corrector_ms": corr.corrector_ms} if corr is not None else {}),
            "total_ms": round((t_end - t0) * 1000, 1)}
     dyn_tag = ""
     if dyn is not None:
@@ -317,13 +419,23 @@ def transcriptions(
             )
         else:
             dyn_tag = f" [dyn: {dyn.match_reason}]"
-    log.info("[%s] %.2fs audio -> %.0f ms%s%s%s: %s", req_id, duration, lat["total_ms"],
-             f" ({skipped})" if skipped else "", dyn_tag,
+    corr_tag = ""
+    if corr is not None:
+        if corr.status == "corrected":
+            n_acc = sum(1 for a in corr.audits if a.get("accepted"))
+            corr_tag = f" [corr: corrected {corr.corrector_ms:.0f}ms min_p={corr.min_prob:.2f} {n_acc}edits]"
+        elif corr.corrector_ms > 0:
+            corr_tag = f" [corr: {corr.status} {corr.corrector_ms:.0f}ms min_p={corr.min_prob:.2f}]"
+        else:
+            corr_tag = f" [corr: {corr.status} min_p={corr.min_prob:.2f}]"
+    log.info("[%s] %.2fs audio -> %.0f ms%s%s%s%s: %s", req_id, duration, lat["total_ms"],
+             f" ({skipped})" if skipped else "", dyn_tag, corr_tag,
              f" [cache released: reserved {released[0]} -> {released[1]} MB]" if released else "", text)
 
     if S.save_corpus and not skipped:
         record = {"id": req_id, "timestamp": now.isoformat(timespec="milliseconds"), "audio": None,
                   "duration_s": round(duration, 3), "text": text, "corrected_text": "",
+                  **({"raw_text": corr.raw_text, "correction": corr.to_metadata()} if corr is not None else {}),
                   "latency_ms": lat, "language": lang, "prompt": ctx, "voiced_rms_dbfs": round(rms_db, 1),
                   "gain_db": round(gain_db, 1), "model": S.model_id,
                   **({"lora": S.lora_dir.name} if S.lora_dir else {}),
@@ -336,7 +448,8 @@ def transcriptions(
 
     return _respond(text, response_format, {"language": lang, "duration": round(duration, 3),
                                             "latency_ms": lat, "skipped": skipped,
-                                            **({"dynamic_context": dyn.to_metadata()} if dyn is not None else {})})
+                                            **({"dynamic_context": dyn.to_metadata()} if dyn is not None else {}),
+                                            **({"correction": corr.to_metadata()} if corr is not None else {})})
 
 
 if __name__ == "__main__":
