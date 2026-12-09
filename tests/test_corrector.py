@@ -271,10 +271,10 @@ class Pass1ExtractAndAppTests(unittest.TestCase):
             app_mod.resolve_model_revision(app_mod.DEFAULT_MODEL_ID, None),
             app_mod.DEFAULT_MODEL_REVISION,
         )
-        self.assertEqual(app_mod.resolve_model_revision("Hu-Lu/Qwen3-ASR-1.7B-Whisper", None), "")
+        self.assertEqual(app_mod.resolve_model_revision("xinyuan-h/Qwen3-ASR-1.7B-Whisper", None), "")
         self.assertEqual(app_mod.resolve_model_revision("Qwen/Qwen3-ASR-0.6B-hf", None), "")
         self.assertEqual(
-            app_mod.resolve_model_revision("Hu-Lu/Qwen3-ASR-1.7B-Whisper", " abc123 "),
+            app_mod.resolve_model_revision("xinyuan-h/Qwen3-ASR-1.7B-Whisper", " abc123 "),
             "abc123",
         )
 

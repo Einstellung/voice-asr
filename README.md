@@ -1,6 +1,6 @@
 # voice-asr：本地多模态大模型语音输入后端（Qwen3-ASR + fcitx5-vinput）
 
-面向 Linux 桌面端（`fcitx5` + [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput)）的轻量级语音识别服务：本地部署 [`Qwen/Qwen3-ASR-1.7B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) 或专为**办公室超小声 / 耳语 + 中英混说**微调发布的 [`Hu-Lu/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/Hu-Lu/Qwen3-ASR-1.7B-Whisper)（`transformers` 原生 `AutoModelForMultimodalLM`），提供 OpenAI 兼容的 `/v1/audio/transcriptions` 接口，并支持**响度归一化、静态/实时动态热词、以及可选的零显存云端门控二阶段纠错（`DeepSeek-V4.1-Flash` + 拼音词表护栏）**。完整实验数据见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+面向 Linux 桌面端（`fcitx5` + [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput)）的轻量级语音识别服务：本地部署 [`Qwen/Qwen3-ASR-1.7B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) 或专为**办公室超小声 / 耳语 + 中英混说**微调发布的 [`xinyuan-h/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/xinyuan-h/Qwen3-ASR-1.7B-Whisper)（`transformers` 原生 `AutoModelForMultimodalLM`），提供 OpenAI 兼容的 `/v1/audio/transcriptions` 接口，并支持**响度归一化、静态/实时动态热词、以及可选的零显存云端门控二阶段纠错（`DeepSeek-V4.1-Flash` + 拼音词表护栏）**。完整实验数据见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 整体链路
 
@@ -23,15 +23,15 @@
 
 | Hugging Face 仓库 | 定位与实测核心指标 | 协议 | 配置方式 |
 |---|---|---|---|
-| **[`Hu-Lu/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/Hu-Lu/Qwen3-ASR-1.7B-Whisper)** | **推荐（小声 / 耳语 + 中英混说专项微调版）**：`AISHELL6-Whisper` 耳语 CER 从 `3.35%` 降至 **`2.09%`**（**-37.6%**）；20 句超小声中英评测从 `11.61%` 降至 **`7.11%`**（`Raw` **`6.64%`**），纯本地追平云端闭源 `qwen3-asr-flash` | `CC BY-NC-SA 4.0`（仅非商用 / 科研） | **方式 1（直接加载合并权重）**：设 `VOICE_ASR_MODEL=Hu-Lu/Qwen3-ASR-1.7B-Whisper`<br>**方式 2（在原版上挂 `lora/`，仅 ~94 MB）**：保持默认 `VOICE_ASR_MODEL`，设 `VOICE_ASR_LORA_DIR=/path/to/lora` |
+| **[`xinyuan-h/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/xinyuan-h/Qwen3-ASR-1.7B-Whisper)** | **推荐（小声 / 耳语 + 中英混说专项微调版）**：`AISHELL6-Whisper` 耳语 CER 从 `3.35%` 降至 **`2.09%`**（**-37.6%**）；20 句超小声中英评测从 `11.61%` 降至 **`7.11%`**（`Raw` **`6.64%`**），纯本地追平云端闭源 `qwen3-asr-flash` | `CC BY-NC-SA 4.0`（仅非商用 / 科研） | **方式 1（直接加载合并权重）**：设 `VOICE_ASR_MODEL=xinyuan-h/Qwen3-ASR-1.7B-Whisper`<br>**方式 2（在原版上挂 `lora/`，仅 ~94 MB）**：保持默认 `VOICE_ASR_MODEL`，设 `VOICE_ASR_LORA_DIR=/path/to/lora` |
 | **[`Qwen/Qwen3-ASR-1.7B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf)** | **默认官方 1.7B 底座**：通用中英识别稳健，显存约 `4.1–4.8 GB` | `Apache-2.0`（可商用） | 默认即用（自动锁定 revision `bcd2b5b7f32b480ab5790554cfa8347f246a14f3`） |
 | **[`Qwen/Qwen3-ASR-0.6B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf)** | **轻量省显存版**：约占一半显存，适合 4–6 GB 显存设备 | `Apache-2.0`（可商用） | 设 `VOICE_ASR_MODEL=Qwen/Qwen3-ASR-0.6B-hf` |
 
-### 关于 [`Hu-Lu/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/Hu-Lu/Qwen3-ASR-1.7B-Whisper)
+### 关于 [`xinyuan-h/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/xinyuan-h/Qwen3-ASR-1.7B-Whisper)
 
 该模型是我们面向**开放办公场景超小声说话**专门微调并公开发布的仓库，内含两套权重格式：
 
-- **根目录完整 BF16 权重（约 `3.8 GB`）**：可直接设置 `VOICE_ASR_MODEL=Hu-Lu/Qwen3-ASR-1.7B-Whisper` 加载（[app.py](app.py) 会自动识别非默认底座、不套用原版 revision）。
+- **根目录完整 BF16 权重（约 `3.8 GB`）**：可直接设置 `VOICE_ASR_MODEL=xinyuan-h/Qwen3-ASR-1.7B-Whisper` 加载（[app.py](app.py) 会自动识别非默认底座、不套用原版 revision）。
 - **`lora/` 轻量 PEFT 适配器（`audio_lora` + `llm_lora`，共约 `94 MB`）**：保留 `Qwen/Qwen3-ASR-1.7B-hf` 为底座并设置 `VOICE_ASR_LORA_DIR` 指向本地 `lora/` 目录，启动时由 [lora_utils.py](lora_utils.py) 零 `peft` 依赖原位合并。
 - **核心微调方法**：
   1. **标点对齐（`AISHELL6-Whisper`）**：在不改动任何原始字符的前提下恢复原生标点，消除原始无标点语料与 `Qwen3-ASR` 分布冲突，使初始训练损失下降 17 倍（`2.18 -> 0.128`）。
@@ -53,7 +53,7 @@
 | `Qwen/Qwen3-ASR-0.6B-hf`（Base） | `5.57%` | `0.72%` | `14.22%` (Raw) / `11.85%` (Norm+词表) | `14/21` | 气声耳语偏弱 |
 | `Qwen/Qwen3-ASR-1.7B-hf`（Base） | `3.35%` | `0.58%` | `10.43%` (Raw) / `11.61%` (Norm) / `8.77%` (Norm+词表) | `17/21` | 默认开源底座 |
 | 云端 `qwen3-asr-flash`（闭源 API） | — | — | `7.82%` (Raw) / `6.64%` (Norm+领域词表) | `18/21` | 需音频上传云端 |
-| **`Hu-Lu/Qwen3-ASR-1.7B-Whisper`** | **`2.09%`** | **`0.48%`** | **`6.64%` (Raw) / `7.11%` (Norm+词表)** | **`17/21`** | **耳语 CER 降 37.6%，纯本地追平云端** |
+| **`xinyuan-h/Qwen3-ASR-1.7B-Whisper`** | **`2.09%`** | **`0.48%`** | **`6.64%` (Raw) / `7.11%` (Norm+词表)** | **`17/21`** | **耳语 CER 降 37.6%，纯本地追平云端** |
 
 ### 二、二阶段纠错方案对比（本地小模型 vs 多模态 vs 云端 API）
 
@@ -71,7 +71,7 @@
 
 ### 三、端到端典型修复示例（20 句小声中英公开测试集）
 
-| `Qwen3-ASR-1.7B` 原版 | `Hu-Lu/Qwen3-ASR-1.7B-Whisper`（一阶段） | `+ DeepSeek-V4.1-Flash`（二阶段纠错） | 修复效果 |
+| `Qwen3-ASR-1.7B` 原版 | `xinyuan-h/Qwen3-ASR-1.7B-Whisper`（一阶段） | `+ DeepSeek-V4.1-Flash`（二阶段纠错） | 修复效果 |
 |---|---|---|---|
 | `书法用的是 F C I T X ...` | **`输入法用的是 fcitx5 ...`** | `输入法用的是 fcitx5 ...` | 微调修复中文耳语同音字与术语 |
 | `请把 Redmine / Redmi 里的安装步骤更新一下` | **`请把 README 里的安装步骤更新一下`** | `请把 README 里的安装步骤更新一下` | 微调修复英文代码库词 |
@@ -129,7 +129,7 @@ voice-asr/
 
 ```bash
 uv sync
-# 首次运行需从 Hugging Face 缓存或下载模型（默认 Qwen/Qwen3-ASR-1.7B-hf；小声耳语可设 VOICE_ASR_MODEL=Hu-Lu/Qwen3-ASR-1.7B-Whisper）
+# 首次运行需从 Hugging Face 缓存或下载模型（默认 Qwen/Qwen3-ASR-1.7B-hf；小声耳语可设 VOICE_ASR_MODEL=xinyuan-h/Qwen3-ASR-1.7B-Whisper）
 .venv/bin/python app.py
 ```
 

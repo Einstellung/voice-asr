@@ -18,7 +18,7 @@ Environment=VOICE_ASR_SAVE_CORPUS=1
 # Environment=VOICE_ASR_DYNAMIC_HOTWORDS=1
 # Environment=VOICE_ASR_DYNAMIC_TTL_S=900
 # Optional Hugging Face whisper-adapted model (CC BY-NC-SA 4.0, non-commercial):
-# Environment=VOICE_ASR_MODEL=Hu-Lu/Qwen3-ASR-1.7B-Whisper
+# Environment=VOICE_ASR_MODEL=xinyuan-h/Qwen3-ASR-1.7B-Whisper
 # Optional zero-VRAM cloud second-stage corrector (store VOICE_ASR_CORRECTOR_API_KEY in cloud.env, chmod 600):
 # EnvironmentFile=-%h/.config/voice-asr/cloud.env
 # Environment=VOICE_ASR_CORRECTOR=1
