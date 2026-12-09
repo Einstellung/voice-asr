@@ -1,6 +1,6 @@
 # voice-asr：本地多模态大模型语音输入后端（Qwen3-ASR + fcitx5-vinput）
 
-面向 Linux 桌面端（`fcitx5` + [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput)）的轻量级语音识别服务：本地部署 [`Qwen/Qwen3-ASR-1.7B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) 或专为**办公室超小声 / 耳语 + 中英混说**微调发布的 [`xinyuan-h/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/xinyuan-h/Qwen3-ASR-1.7B-Whisper)（`transformers` 原生 `AutoModelForMultimodalLM`），提供 OpenAI 兼容的 `/v1/audio/transcriptions` 接口，并支持**响度归一化、静态/实时动态热词、以及可选的零显存云端门控二阶段纠错（`DeepSeek-V4.1-Flash` + 拼音词表护栏）**。完整实验数据见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+面向 Linux 桌面端（`fcitx5` + [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput)）的轻量级语音识别服务：本地部署 [`Qwen/Qwen3-ASR-1.7B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) 或专为**办公室超小声 / 耳语 + 中英混说**微调发布的 [`xinyuan-h/Qwen3-ASR-1.7B-Whisper`](https://huggingface.co/xinyuan-h/Qwen3-ASR-1.7B-Whisper)（`transformers` 原生 `AutoModelForMultimodalLM`），提供 OpenAI 兼容的 `/v1/audio/transcriptions` 接口，并支持**响度归一化、静态/实时动态热词、以及可选的零显存云端门控错词纠错（`DeepSeek-V4.1-Flash` + 拼音词表护栏）**。完整实验数据见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 整体链路
 
@@ -11,10 +11,10 @@
               └─> voice-asr (127.0.0.1:8765)
                     ├─ 响度归一化 (-20 dBFS) + 静音过滤
                     ├─ 静态热词 (context.txt) + 当前焦点会话实时动态热词
-                    ├─ Pass-1：本地 Qwen3-ASR (bf16) 解码 + token 置信度提取
+                    ├─ 本地 Qwen3-ASR (bf16) 识别 + token 置信度提取
                     └─ [可选] min_p < 0.75 门控 (~72% 高置信句直接跳过，0 额外延迟)
                           └─> 低置信句直连 DeepSeek-V4.1-Flash (关思考) + 拼音词表护栏
-                                └─> 文本上屏（异常/超时自动回退 Pass-1 原文）
+                                └─> 文本上屏（异常/超时自动回退 Qwen3-ASR 原文）
 ```
 
 ## Hugging Face 模型说明
@@ -41,7 +41,7 @@
 
 ## 算法对比与实测效果
 
-### 一、一阶段声学模型对比（超小声 / 耳语 + 中英混说）
+### 一、语音识别模型对比（超小声 / 耳语 + 中英混说）
 
 测试基准：① [`AISHELL6-Whisper`](https://huggingface.co/datasets/SMIIP-lab/AISHELL6-Whisper) 公开测试子集（`1,000` 句未见说话人：`500` 耳语 + `500` 正常，无 Prompt）；② 20 句超小声中英混合开发口述集（`-44` 至 `-48 dBFS` 近场轻声，422 字，含 `21` 个英文技术术语）。
 
@@ -55,13 +55,13 @@
 | 云端 `qwen3-asr-flash`（闭源 API） | — | — | `7.82%` (Raw) / `6.64%` (Norm+领域词表) | `18/21` | 需音频上传云端 |
 | **`xinyuan-h/Qwen3-ASR-1.7B-Whisper`** | **`2.09%`** | **`0.48%`** | **`6.64%` (Raw) / `7.11%` (Norm+词表)** | **`17/21`** | **耳语 CER 降 37.6%，纯本地追平云端** |
 
-### 二、二阶段纠错方案对比（本地小模型 vs 多模态 vs 云端 API）
+### 二、错词纠错模型对比（本地小模型 vs 多模态 vs 云端 API）
 
-为公平对比二阶段纠错算法本身，以下各方案均在同一份**微调 `1.7B` 一阶段缓存草稿 + 低置信 token 候选**上同口径评测（Pass-1 基线：20 句中英 `norm+ctx = 7.35% (19/21)`；`AISHELL6` 1,000 句 `= 2.39% W / 0.47% N`）：
+为公平对比纠错模型本身的效果，以下各方案均基于同一份**微调版 `Qwen3-ASR-1.7B` 识别草稿与低置信 token 候选**进行同口径评测（`20 句中英 norm+ctx` 考察**专业术语与中英混说纠错收益**；`AISHELL6 1,000 句` 无任何专有词表，考察**纯普通话日常短句是否会被误改破坏**）：
 
-| 二阶段纠错方案 | 额外显存 | 单句延迟（中位 / 均值 / 最坏） | `min_p<0.75` 门控均摊 | 20 句中英 `norm+ctx` | `AISHELL6` 1,000 句（`W / N`） | 千句成本与部署评价 |
+| 纠错方案（接在微调版 `Qwen3-ASR-1.7B` 之后） | 额外显存 | 单句延迟（中位 / 均值 / 最坏） | `min_p<0.75` 门控均摊 | 20 句中英 `norm+ctx`（纠错收益） | 纯普通话防误改测试：`AISHELL6` 1,000 句（耳语 / 正常字错率） | 千句成本与部署评价 |
 |---|---:|---|---|---|---|---|
-| **仅 Pass-1 直出（基线）** | `0 MB` | `0 ms` | `0 ms` | `7.35% (19/21)` | `2.39% / 0.47%` | `¥0`，纯本地基线 |
+| **仅微调版 `Qwen3-ASR-1.7B`（无纠错基线）** | `0 MB` | `0 ms` | `0 ms` | `7.35% (19/21)` | `2.39% / 0.47%` | `¥0`，纯本地基线 |
 | `+ Qwen3-4B-Instruct-2507 (BF16)` | `+7,672 MB` | `391 / 423 ms` | `117 ms` | `6.40% (20/21)` | `2.43% / 0.47%` *(无护栏 `2.65% / 0.65%`)* | 12GB 显卡无法与 `1.7B` 共存 |
 | `+ Qwen3-4B-Instruct-2507 (4-bit NF4)` | `+2,530 MB` *(峰 5.86G)* | `852 / 1,078 ms` | `298 ms` | `7.82% (19/21)` | `2.37% / 0.44%` *(无护栏 `2.57% / 1.20%`)* | 占 2.5G 显存且中英混合量化退化 |
 | `+ Qwen2.5-7B-Instruct (BF16 / NF4)` | `+5,290 MB+` | — | — | `7.58% (19/21)` | `2.58% / 0.52%` | 显存超限且效果弱于 `Qwen3-4B` |
@@ -71,20 +71,20 @@
 
 ### 三、端到端典型修复示例（20 句小声中英公开测试集）
 
-| `Qwen3-ASR-1.7B` 原版 | `xinyuan-h/Qwen3-ASR-1.7B-Whisper`（一阶段） | `+ DeepSeek-V4.1-Flash`（二阶段纠错） | 修复效果 |
+| `Qwen3-ASR-1.7B` 原版 | `xinyuan-h/Qwen3-ASR-1.7B-Whisper` | `+ DeepSeek-V4.1-Flash` 纠错 | 修复效果 |
 |---|---|---|---|
-| `书法用的是 F C I T X ...` | **`输入法用的是 fcitx5 ...`** | `输入法用的是 fcitx5 ...` | 微调修复中文耳语同音字与术语 |
-| `请把 Redmine / Redmi 里的安装步骤更新一下` | **`请把 README 里的安装步骤更新一下`** | `请把 README 里的安装步骤更新一下` | 微调修复英文代码库词 |
-| `把日志线级别调成第八` | **`把日志线级别调成 debug`** | **`把日志级别调成 debug`** | 一阶段修 `debug`，二阶段修 `日志线级别` |
-| `这个演员在手机上显示不全` | **`这个页面在手机上显示不全`** | `这个页面在手机上显示不全` | 微调消除无声调中文同音歧义 |
-| `这个导刊儿太大了` | `这个导刊儿太大了` | **`这个Docker太大了`** | 一阶段声学备选 + 词表护栏精准救回 `Docker` |
+| `书法用的是 F C I T X ...` | **`输入法用的是 fcitx5 ...`** | `输入法用的是 fcitx5 ...` | `Qwen3-ASR-1.7B-Whisper` 修复中文耳语同音字与术语 |
+| `请把 Redmine / Redmi 里的安装步骤更新一下` | **`请把 README 里的安装步骤更新一下`** | `请把 README 里的安装步骤更新一下` | `Qwen3-ASR-1.7B-Whisper` 修复英文代码库词 |
+| `把日志线级别调成第八` | **`把日志线级别调成 debug`** | **`把日志级别调成 debug`** | `Qwen3-ASR-1.7B-Whisper` 修 `debug`，`DeepSeek-V4.1-Flash` 修 `日志线级别` |
+| `这个演员在手机上显示不全` | **`这个页面在手机上显示不全`** | `这个页面在手机上显示不全` | `Qwen3-ASR-1.7B-Whisper` 消除无声调中文同音歧义 |
+| `这个导刊儿太大了` | `这个导刊儿太大了` | **`这个Docker太大了`** | 声学备选 + 词表护栏辅助 `DeepSeek-V4.1-Flash` 救回 `Docker` |
 
 ### 四、关键工程结论
 
 1. **专精耳语微调远胜通用多模态裸听**：`AISHELL6` 耳语集上微调后 `1.7B` 为 **`2.09%`**，而未微调的原生多模态 `Gemma 4 E4B` 达 `64.36%`。
 2. **云端非思考模型补齐最后一块短板**：关闭思考链直连 `DeepSeek-V4.1-Flash` 后，以 **`0` 额外显存**把 20 句中英 CER 从 `7.35%` 进一步压到 **`5.92% (20/21)`**，且没有 `Muse Ember 1.1` 的隐藏思考长尾（`2.5–10.1s`）。
 3. **拼音词表护栏不可或缺**：没有护栏时，`Qwen3-4B NF4` 会把正常普通话误改率从 `0.47%` 推高到 `1.20%`、`DeepSeek` 也会从 `0.47%` 升至 `0.64%`；叠加确定性护栏后全部压回 **`0.44%–0.50%`**。
-4. **置信度门控实现“绝大多数句零上传、零等待”**：`min_p < 0.75` 直接跳过 **`72.4%`** 的高置信句子，二阶段均摊仅 **`+241 ms`**。更多消融与门控阈值扫频详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+4. **置信度门控实现“绝大多数句零上传、零等待”**：`min_p < 0.75` 直接跳过 **`72.4%`** 的高置信句子，均摊纠错延迟仅 **`+241 ms`**。更多消融与门控阈值扫频详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 特性
 
@@ -93,7 +93,7 @@
 - **空输入 / 静音拦截**：短于 `0.3s` 或有声片段不足 `0.1s` 的录音直接返回空字符串，防止大模型产生幻觉。
 - **热词表热重载**：修改 [context.txt](context.txt) 后无需重启服务，下一次请求自动按文件 mtime 重新加载。
 - **实时动态热词**：每次请求即时反向读取当前焦点终端/编辑器所在会话（支持 Antigravity / Claude Code / Codex）的上一条助手回复，结合 X11 活动窗口标题、工作区归属与 15 分钟有效期防串台后，纯本地提取精简热词拼入 `context.txt`（零额外依赖，耗时通常 `< 15 ms`；可通过 `GET /hotwords` 实时预览）。
-- **可选零显存云端纠错**：默认关闭（保持纯本地离线与零上传）；开启后利用 Pass-1 token 置信度门控（`min_p < 0.75`）跳过约 `72%` 高置信正常句，仅将低置信句结合声学备选、词表与近 3 句历史直连 `DeepSeek-V4.1-Flash`（关思考模式 + 拼音/词表护栏），零额外显存、均摊延迟 ~`241 ms`、断网超时自动回退原文。
+- **可选零显存云端纠错**：默认关闭（保持纯本地离线与零上传）；开启后利用 `Qwen3-ASR` token 置信度门控（`min_p < 0.75`）跳过约 `72%` 高置信正常句，仅将低置信句结合声学备选、词表与近 3 句历史直连 `DeepSeek-V4.1-Flash`（关思考模式 + 拼音/词表护栏），零额外显存、均摊延迟 ~`241 ms`、断网超时自动回退原文。
 - **可选语料留存**：保存 16kHz 单声道原始音频与识别元数据（`records.jsonl` 含 `corrected_text` 字段），便于后续微调或评测（默认不入 Git）。
 
 ## 目录结构
@@ -102,7 +102,7 @@
 voice-asr/
 ├── app.py                        # FastAPI + Qwen3-ASR 推理与服务入口
 ├── audio_utils.py                # 16kHz 解码、静音检测与响度归一化
-├── corrector.py                  # Pass-1 低置信提取 + 可选云端纠错与拼音护栏
+├── corrector.py                  # Qwen3-ASR 低置信提取 + 可选云端纠错与拼音护栏
 ├── hotwords.py                   # 上一轮会话动态热词提取与防串台选择
 ├── lora_utils.py                 # PEFT LoRA 权重启动期原位合并（免 peft 依赖）
 ├── context.txt                   # 术语表 / 上下文 prompt（支持热重载）
@@ -114,11 +114,11 @@ voice-asr/
 │   └── fcitx5-vinput.conf        # fcitx5 按键配置示例（Alt_R / Control_R / Shift_R）
 ├── tests/
 │   ├── test_audio_utils.py       # 音频处理离线单元测试
-│   ├── test_corrector.py         # 云端纠错、护栏与 Pass-1 提取单元测试
+│   ├── test_corrector.py         # 云端纠错、护栏与低置信提取单元测试
 │   ├── test_hotwords.py          # 动态热词提取与窗口隔离单元测试
 │   ├── test_lora_utils.py        # LoRA 合并离线单元测试
 │   └── smoke_test.py             # HTTP 接口冒烟测试
-└── docs/BENCHMARKS.md            # 完整阶段评测与消融数据记录
+└── docs/BENCHMARKS.md            # 完整模型对比与消融评测记录
 ```
 
 ## 快速开始
@@ -187,7 +187,7 @@ journalctl --user -u voice-asr -f
 systemctl --user stop voice-asr.service
 ```
 
-### 4. 可选：启用零显存云端二阶段纠错（`DeepSeek-V4.1-Flash`）
+### 4. 可选：启用零显存云端纠错（`DeepSeek-V4.1-Flash`）
 
 默认完全关闭，保持纯本地离线与零文本上传；开启后**不增加任何本地显存占用**：
 
@@ -233,13 +233,13 @@ systemctl --user stop voice-asr.service
 | `VOICE_ASR_DYNAMIC_MAX_TERMS` / `VOICE_ASR_DYNAMIC_MAX_CHARS` | `20` / `140` | 动态热词最大词数与最大字符数上限 |
 | `VOICE_ASR_DYNAMIC_SOURCES` | `antigravity,claude,codex` | 启用的会话历史来源（逗号分隔） |
 | `VOICE_ASR_DYNAMIC_WINDOW_CLASSES` | 常见终端与编辑器 | 允许注入动态热词的 X11 `WM_CLASS` 列表（设 `*` 放行全部窗口） |
-| `VOICE_ASR_CORRECTOR` | `0` | 是否启用云端二阶段纠错（`1` 开启，`0` 关闭） |
+| `VOICE_ASR_CORRECTOR` | `0` | 是否启用云端错词纠错（`1` 开启，`0` 关闭） |
 | `VOICE_ASR_CORRECTOR_API_KEY` | 空（回退 `DEEPSEEK_API_KEY`） | 云端纠错 API Key（建议放 `cloud.env`，勿入 Git） |
 | `VOICE_ASR_CORRECTOR_BASE_URL` / `VOICE_ASR_CORRECTOR_MODEL` | `https://api.deepseek.com/v1` / `deepseek-flash` | OpenAI 兼容接口地址与模型 ID |
 | `VOICE_ASR_CORRECTOR_THINKING_DISABLED` | `1` | 对 DeepSeek 等支持模型关闭思考链以压低延迟（`0` 不传该字段） |
 | `VOICE_ASR_CORRECTOR_EXTRA_BODY` | 空 | 可选 JSON 对象字符串，附加合并到云端请求体中 |
 | `VOICE_ASR_CORRECTOR_MIN_PROB_GATE` | `0.75` | 低于该最低 token 概率时才触发云端纠错（`1.01` 表示全量触发） |
-| `VOICE_ASR_CORRECTOR_CONF_THRESH` | `0.85` | Pass-1 收集低置信候选词的阈值 |
+| `VOICE_ASR_CORRECTOR_CONF_THRESH` | `0.85` | 从 `Qwen3-ASR` 收集低置信候选词的概率阈值 |
 | `VOICE_ASR_CORRECTOR_DIRECT` | `1` | 直连云端接口并忽略系统代理（国内接口推荐 `1`） |
 | `VOICE_ASR_CORRECTOR_TIMEOUT_S` / `VOICE_ASR_CORRECTOR_MAX_TOKENS` | `3.0` / `128` | 请求超时（秒）与最大生成 token 数（超时自动回退原文） |
 | `VOICE_ASR_CORRECTOR_HISTORY_TURNS` / `VOICE_ASR_CORRECTOR_HISTORY_TTL_S` | `3` / `300` | 传给纠错器的近期历史句数与有效期（秒） |
