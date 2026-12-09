@@ -24,6 +24,14 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from audio_utils import TARGET_SR, decode_to_16k_mono, normalize_level, voiced_stats
+from hotwords import (
+    DEFAULT_WINDOW_CLASSES,
+    DynamicHotwordConfig,
+    DynamicHotwordResolver,
+    HotwordResolution,
+    compose_prompt,
+)
+from lora_utils import merge_lora_dir
 
 HERE = Path(__file__).resolve().parent
 
@@ -42,6 +50,7 @@ class Settings:
     port = int(_env("VOICE_ASR_PORT", "8765"))
     model_id = _env("VOICE_ASR_MODEL", "Qwen/Qwen3-ASR-1.7B-hf")
     model_revision = _env("VOICE_ASR_MODEL_REVISION", "bcd2b5b7f32b480ab5790554cfa8347f246a14f3")
+    lora_dir = Path(v).expanduser() if (v := _env("VOICE_ASR_LORA_DIR", "").strip()) else None
     device = _env("VOICE_ASR_DEVICE", "cuda:0")
     language = _env("VOICE_ASR_LANGUAGE", "Chinese")
     context_file = Path(_env("VOICE_ASR_CONTEXT_FILE", str(HERE / "context.txt")))
@@ -55,6 +64,18 @@ class Settings:
     max_new_tokens = int(_env("VOICE_ASR_MAX_NEW_TOKENS", "1024"))
     warmup = _env_bool("VOICE_ASR_WARMUP", True)
     cache_slack_mb = float(_env("VOICE_ASR_CACHE_SLACK_MB", "512"))
+    dynamic_hotwords = _env_bool("VOICE_ASR_DYNAMIC_HOTWORDS", True)
+    dynamic_ttl_s = float(_env("VOICE_ASR_DYNAMIC_TTL_S", "900"))
+    dynamic_max_terms = int(_env("VOICE_ASR_DYNAMIC_MAX_TERMS", "20"))
+    dynamic_max_chars = int(_env("VOICE_ASR_DYNAMIC_MAX_CHARS", "140"))
+    dynamic_sources = tuple(
+        s.strip().lower() for s in _env("VOICE_ASR_DYNAMIC_SOURCES", "antigravity,claude,codex").split(",") if s.strip()
+    )
+    dynamic_window_classes = tuple(
+        s.strip().lower()
+        for s in _env("VOICE_ASR_DYNAMIC_WINDOW_CLASSES", ",".join(DEFAULT_WINDOW_CLASSES)).split(",")
+        if s.strip()
+    )
 
 
 S = Settings()
@@ -93,9 +114,16 @@ class Engine:
 
         self.torch = torch
         t0 = time.time()
-        self.processor = AutoProcessor.from_pretrained(S.model_id, revision=S.model_revision)
+        rev = S.model_revision.strip() or None
+        self.processor = AutoProcessor.from_pretrained(S.model_id, revision=rev)
         self.model = AutoModelForMultimodalLM.from_pretrained(
-            S.model_id, revision=S.model_revision, dtype=torch.bfloat16, device_map=S.device)
+            S.model_id, revision=rev, dtype=torch.bfloat16, device_map=S.device)
+        if S.lora_dir:
+            t_lora = time.time()
+            merged = merge_lora_dir(self.model, S.lora_dir)
+            if self.model.device.type == "cuda":
+                torch.cuda.empty_cache()
+            log.info("merged LoRA from %s (%s) in %.2fs", S.lora_dir, merged, time.time() - t_lora)
         self.model.eval()
         self.lock = threading.Lock()
         # All CUDA work runs on this one thread: every thread that touches CUDA gets its own cuBLAS
@@ -145,8 +173,31 @@ class Engine:
 
 
 context = ContextFile(S.context_file)
+dynamic_resolver = DynamicHotwordResolver(
+    DynamicHotwordConfig(
+        enabled=S.dynamic_hotwords,
+        ttl_s=S.dynamic_ttl_s,
+        max_terms=S.dynamic_max_terms,
+        max_chars=S.dynamic_max_chars,
+        sources=S.dynamic_sources,
+        window_classes=S.dynamic_window_classes,
+    )
+)
 engine: Engine | None = None
 corpus_lock = threading.Lock()
+
+
+def _resolve_request_prompt(client_prompt: str = "") -> HotwordResolution:
+    static_ctx = context.get()
+    try:
+        return dynamic_resolver.resolve(static_context=static_ctx, client_prompt=client_prompt)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("dynamic hotword resolution failed, falling back to static context: %s", exc)
+        return HotwordResolution(
+            terms=[],
+            prompt=compose_prompt(static_ctx, [], client_prompt),
+            match_reason="fallback_error",
+        )
 
 
 def _load_engine() -> None:
@@ -193,8 +244,17 @@ def _respond(text: str, fmt: str, extra: dict):
 
 @app.get("/health")
 def health():
-    return {"status": "ok" if engine else "loading", "model": S.model_id, "context": context.get(),
-            "save_corpus": S.save_corpus, **(engine.memory_mb() if engine else {})}
+    return {"status": "ok" if engine else "loading", "model": S.model_id,
+            **({"lora": S.lora_dir.name} if S.lora_dir else {}),
+            "context": context.get(), "dynamic_hotwords": S.dynamic_hotwords,
+            "dynamic_ttl_s": S.dynamic_ttl_s, "save_corpus": S.save_corpus,
+            **(engine.memory_mb() if engine else {})}
+
+
+@app.get("/hotwords")
+def hotwords():
+    res = _resolve_request_prompt("")
+    return {"static_context": context.get(), "prompt": res.prompt, **res.to_metadata()}
 
 
 @app.get("/v1/models")
@@ -224,7 +284,7 @@ def transcriptions(
     t_dec = time.perf_counter()
     duration = audio.size / TARGET_SR
     lang = LANG_MAP.get(language.strip().lower(), language.strip()) if language.strip() else S.language
-    ctx = " ".join(p for p in (context.get(), prompt.strip()) if p)
+    ctx = compose_prompt(context.get(), [], prompt)
 
     _, n_voiced = voiced_stats(audio, S.floor_dbfs)
     skipped = None
@@ -234,16 +294,31 @@ def transcriptions(
         skipped = "silent"
 
     rms_db = gain_db = released = None
+    dyn: HotwordResolution | None = None
     if skipped:
         text = ""
     else:
+        dyn = _resolve_request_prompt(prompt)
+        ctx = dyn.prompt
         norm, rms_db, gain_db = normalize_level(audio, S.target_dbfs, S.floor_dbfs)
         text, released = engine.transcribe(norm, lang, ctx)
     t_end = time.perf_counter()
-    lat = {"decode_ms": round((t_dec - t0) * 1000, 1), "infer_ms": round((t_end - t_dec) * 1000, 1),
+    lat = {"decode_ms": round((t_dec - t0) * 1000, 1),
+           **({"dyn_ms": dyn.resolve_ms} if dyn is not None else {}),
+           "infer_ms": round((t_end - t_dec) * 1000, 1),
            "total_ms": round((t_end - t0) * 1000, 1)}
-    log.info("[%s] %.2fs audio -> %.0f ms%s%s: %s", req_id, duration, lat["total_ms"],
-             f" ({skipped})" if skipped else "",
+    dyn_tag = ""
+    if dyn is not None:
+        if dyn.terms:
+            cid_short = (dyn.conv_id or "")[:8]
+            dyn_tag = (
+                f" [dyn: {dyn.source}/{cid_short} {dyn.match_reason} "
+                f"{dyn.age_s}s {len(dyn.terms)}terms {dyn.resolve_ms}ms]"
+            )
+        else:
+            dyn_tag = f" [dyn: {dyn.match_reason}]"
+    log.info("[%s] %.2fs audio -> %.0f ms%s%s%s: %s", req_id, duration, lat["total_ms"],
+             f" ({skipped})" if skipped else "", dyn_tag,
              f" [cache released: reserved {released[0]} -> {released[1]} MB]" if released else "", text)
 
     if S.save_corpus and not skipped:
@@ -251,6 +326,8 @@ def transcriptions(
                   "duration_s": round(duration, 3), "text": text, "corrected_text": "",
                   "latency_ms": lat, "language": lang, "prompt": ctx, "voiced_rms_dbfs": round(rms_db, 1),
                   "gain_db": round(gain_db, 1), "model": S.model_id,
+                  **({"lora": S.lora_dir.name} if S.lora_dir else {}),
+                  **({"dynamic_context": dyn.to_metadata()} if dyn is not None else {}),
                   "client": {"model": model, "language": language, "prompt": prompt}}
         try:
             _save_corpus(req_id, now, audio, record)
@@ -258,7 +335,8 @@ def transcriptions(
             log.exception("failed to save corpus record")
 
     return _respond(text, response_format, {"language": lang, "duration": round(duration, 3),
-                                            "latency_ms": lat, "skipped": skipped})
+                                            "latency_ms": lat, "skipped": skipped,
+                                            **({"dynamic_context": dyn.to_metadata()} if dyn is not None else {})})
 
 
 if __name__ == "__main__":

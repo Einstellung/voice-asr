@@ -18,6 +18,7 @@
 - **低音量友好**：参考 [audio_utils.py](audio_utils.py)，仅对高于 `-50 dBFS` 的有声片段计算 RMS 并归一化到 `-20 dBFS`（最大增益 +40 dB，峰值限幅 ±0.99），避免小声说话漏字。
 - **空输入 / 静音拦截**：短于 `0.3s` 或有声片段不足 `0.1s` 的录音直接返回空字符串，防止大模型产生幻觉。
 - **热词表热重载**：修改 [context.txt](context.txt) 后无需重启服务，下一次请求自动按文件 mtime 重新加载。
+- **实时动态热词**：每次请求即时反向读取当前焦点终端/编辑器所在会话（支持 Antigravity / Claude Code / Codex）的上一条助手回复，结合 X11 活动窗口标题、工作区归属与 15 分钟有效期防串台后，纯本地提取精简热词拼入 `context.txt`（零额外依赖，耗时通常 < 15 ms；可通过 `GET /hotwords` 实时预览）。
 - **中英混说效果好**：RTX 3060 12GB 实测 5s 音频延迟约 0.28s（RTF ≈ 0.04–0.05），详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 - **可选语料留存**：保存 16kHz 单声道原始音频与识别元数据（`records.jsonl` 含 `corrected_text` 字段），便于后续微调或评测（默认不入 Git）。
 
@@ -27,6 +28,8 @@
 voice-asr/
 ├── app.py                        # FastAPI + Qwen3-ASR-1.7B 推理服务
 ├── audio_utils.py                # 16kHz 解码、静音检测与响度归一化
+├── hotwords.py                   # 上一轮会话动态热词提取与防串台选择
+├── lora_utils.py                 # PEFT LoRA 权重启动期原位合并（免 peft 依赖）
 ├── context.txt                   # 术语表 / 上下文 prompt（支持热重载）
 ├── pyproject.toml / uv.lock      # Python 3.12 锁定依赖
 ├── requirements.txt              # pip 等价依赖列表
@@ -36,6 +39,8 @@ voice-asr/
 │   └── fcitx5-vinput.conf        # fcitx5 按键配置示例（Alt_R / Control_R / Shift_R）
 ├── tests/
 │   ├── test_audio_utils.py       # 音频处理离线单元测试
+│   ├── test_hotwords.py          # 动态热词提取与窗口隔离单元测试
+│   ├── test_lora_utils.py        # LoRA 合并离线单元测试
 │   └── smoke_test.py             # HTTP 接口冒烟测试
 └── docs/BENCHMARKS.md            # 本地评测对比记录
 ```
@@ -56,6 +61,7 @@ uv sync
 
 ```bash
 curl -s http://127.0.0.1:8765/health
+curl -s http://127.0.0.1:8765/hotwords
 ```
 
 ### 2. 安装并配置 fcitx5-vinput（Ubuntu 24.04 示例）
@@ -111,6 +117,7 @@ systemctl --user stop voice-asr.service
 |---|---|---|
 | `VOICE_ASR_HOST` / `VOICE_ASR_PORT` | `127.0.0.1` / `8765` | 监听地址与端口 |
 | `VOICE_ASR_MODEL` / `VOICE_ASR_MODEL_REVISION` | `Qwen/Qwen3-ASR-1.7B-hf` / `bcd2b5b7...` | Hugging Face 模型与锁定版本 |
+| `VOICE_ASR_LORA_DIR` | 空 | 可选 PEFT LoRA 适配器目录（含 `audio_lora/` 与/或 `llm_lora/`，启动时免 `peft` 原位合并） |
 | `VOICE_ASR_DEVICE` | `cuda:0` | 推理设备 |
 | `VOICE_ASR_LANGUAGE` | `Chinese` | 默认语言 |
 | `VOICE_ASR_CONTEXT_FILE` | `./context.txt` | 热词/上下文文件 |
@@ -122,6 +129,11 @@ systemctl --user stop voice-asr.service
 | `VOICE_ASR_MAX_NEW_TOKENS` | `1024` | 最大生成 token 数 |
 | `VOICE_ASR_WARMUP` | `1` | 启动时是否空跑一次推理预热 |
 | `VOICE_ASR_CACHE_SLACK_MB` | `512` | 显存缓存比预热后多出这么多 MB 时，请求结束后归还给驱动 |
+| `VOICE_ASR_DYNAMIC_HOTWORDS` | `1` | 是否按请求实时抽取上一轮助手回复动态热词（`0` 关闭） |
+| `VOICE_ASR_DYNAMIC_TTL_S` | `900` | 上一轮回复有效期（秒，默认 15 分钟；`<= 0` 不限） |
+| `VOICE_ASR_DYNAMIC_MAX_TERMS` / `VOICE_ASR_DYNAMIC_MAX_CHARS` | `20` / `140` | 动态热词最大词数与最大字符数上限 |
+| `VOICE_ASR_DYNAMIC_SOURCES` | `antigravity,claude,codex` | 启用的会话历史来源（逗号分隔） |
+| `VOICE_ASR_DYNAMIC_WINDOW_CLASSES` | 常见终端与编辑器 | 允许注入动态热词的 X11 `WM_CLASS` 列表（设 `*` 放行全部窗口） |
 
 ### 显存
 
