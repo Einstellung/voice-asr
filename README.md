@@ -265,4 +265,4 @@ PyTorch 的缓存分配器会留着处理过的最长那句话占的显存，长
 
 ## License
 
-[MIT](LICENSE)
+[MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)](LICENSE)
